@@ -1,3 +1,5 @@
 /data/
 /estadowebs
 /estadowebs.exe
+config.bat
+node_modules
