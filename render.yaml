@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: estadowebs-innovate-academy
+    runtime: go
+    plan: 0.5c-512mb
+    region: frankfurt
+    buildCommand: go build -o estadowebs .
+    startCommand: ./estadowebs
+    healthCheckPath: /health
+    envVars:
+      - key: REQUIRE_ADMIN_PASSWORD
+        value: "true"
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: SITES_DATA_PATH
+        value: /var/data/sites.json
+    disk:
+      name: estadowebs-data
+      mountPath: /var/data
+      sizeGB: 1

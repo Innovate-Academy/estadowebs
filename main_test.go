@@ -1,7 +1,11 @@
 package main
 
 import (
+	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -70,5 +74,55 @@ func TestMonitorPersistsSitesAndDeletion(t *testing.T) {
 	}
 	if got := len(monitor.list()); got != 1 {
 		t.Fatalf("reloaded monitor contains %d sites after deletion, want 1", got)
+	}
+}
+
+func TestMutationRoutesRequireAdminPassword(t *testing.T) {
+	t.Setenv("REQUIRE_ADMIN_PASSWORD", "true")
+	monitor, err := newMonitor(filepath.Join(t.TempDir(), "sites.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	request := httptest.NewRequest(http.MethodPost, "/api/sites", strings.NewReader(`{"name":"Example","url":"example.com"}`))
+	response := httptest.NewRecorder()
+	monitor.handler().ServeHTTP(response, request)
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unconfigured admin password status = %d, want %d", response.Code, http.StatusServiceUnavailable)
+	}
+
+	t.Setenv("ADMIN_PASSWORD", "test-password")
+	handler := monitor.handler()
+	request = httptest.NewRequest(http.MethodPost, "/api/sites", strings.NewReader(`{"name":"Example","url":"example.com"}`))
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthorized POST status = %d, want %d", response.Code, http.StatusUnauthorized)
+	}
+
+	request = httptest.NewRequest(http.MethodPost, "/api/sites", strings.NewReader(`{"name":"Example","url":"example.com"}`))
+	request.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("admin:test-password")))
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusCreated {
+		t.Fatalf("authorized POST status = %d, want %d: %s", response.Code, http.StatusCreated, response.Body.String())
+	}
+}
+
+func TestListenAddress(t *testing.T) {
+	t.Setenv("ADDR", "")
+	t.Setenv("PORT", "")
+	if got := listenAddress(); got != "127.0.0.1:8080" {
+		t.Fatalf("listenAddress() = %q, want local default", got)
+	}
+
+	t.Setenv("PORT", "10000")
+	if got := listenAddress(); got != "0.0.0.0:10000" {
+		t.Fatalf("listenAddress() = %q, want Render port", got)
+	}
+
+	t.Setenv("ADDR", "127.0.0.1:9090")
+	if got := listenAddress(); got != "127.0.0.1:9090" {
+		t.Fatalf("listenAddress() = %q, want ADDR override", got)
 	}
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
@@ -309,12 +310,43 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	}
 }
 
+func requireAdmin(next http.HandlerFunc) http.HandlerFunc {
+	password := os.Getenv("ADMIN_PASSWORD")
+	required := os.Getenv("REQUIRE_ADMIN_PASSWORD") == "true"
+	return func(w http.ResponseWriter, r *http.Request) {
+		if password == "" {
+			if required {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "La gestión requiere configurar una contraseña"})
+				return
+			}
+			next(w, r)
+			return
+		}
+		username, provided, ok := r.BasicAuth()
+		if !ok || username != "admin" || subtle.ConstantTimeCompare([]byte(provided), []byte(password)) != 1 {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Contraseña de administración incorrecta"})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func listenAddress() string {
+	if address := os.Getenv("ADDR"); address != "" {
+		return address
+	}
+	if port := os.Getenv("PORT"); port != "" {
+		return net.JoinHostPort("0.0.0.0", port)
+	}
+	return "127.0.0.1:8080"
+}
+
 func (m *monitor) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/sites", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, m.list())
 	})
-	mux.HandleFunc("POST /api/sites", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/sites", requireAdmin(func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, 8192)
 		var request siteRequest
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -328,8 +360,8 @@ func (m *monitor) handler() http.Handler {
 		}
 		writeJSON(w, http.StatusCreated, site)
 		go m.checkOne(context.Background(), site)
-	})
-	mux.HandleFunc("DELETE /api/sites/{id}", func(w http.ResponseWriter, r *http.Request) {
+	}))
+	mux.HandleFunc("DELETE /api/sites/{id}", requireAdmin(func(w http.ResponseWriter, r *http.Request) {
 		removed, err := m.remove(r.PathValue("id"))
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "No se pudo guardar el cambio"})
@@ -340,7 +372,7 @@ func (m *monitor) handler() http.Handler {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
-	})
+	}))
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
@@ -386,10 +418,10 @@ func main() {
 			}
 		}
 	}()
-	address := os.Getenv("ADDR")
-	if address == "" {
-		address = "127.0.0.1:8080"
+	if os.Getenv("REQUIRE_ADMIN_PASSWORD") == "true" && strings.TrimSpace(os.Getenv("ADMIN_PASSWORD")) == "" {
+		log.Fatal("ADMIN_PASSWORD es obligatorio cuando REQUIRE_ADMIN_PASSWORD está activado")
 	}
+	address := listenAddress()
 	server := &http.Server{
 		Addr:              address,
 		Handler:           m.handler(),
