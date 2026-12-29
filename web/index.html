@@ -96,7 +96,7 @@
       </button>
     </header>
 
-    <div class="summary"><span class="live-dot"></span><span>Comprobaciones automáticas cada 30 segundos</span></div>
+    <div class="summary"><span class="live-dot"></span><span>Comprobaciones automáticas programadas</span></div>
 
     <section id="form-panel" class="form-panel" hidden>
       <h2 class="form-title">Añadir una web</h2>
@@ -256,7 +256,7 @@
     })
 
     loadSites()
-    refreshTimer = setInterval(loadSites, 5000)
+    refreshTimer = setInterval(loadSites, 30000)
     window.addEventListener('beforeunload', () => clearInterval(refreshTimer), { once: true })
   </script>
 </body>

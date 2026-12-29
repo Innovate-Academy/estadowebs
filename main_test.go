@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
@@ -45,11 +46,15 @@ func TestMonitorPersistsSitesAndDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := len(monitor.list()); got != 1 {
+	sites, err := monitor.list(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(sites); got != 1 {
 		t.Fatalf("new monitor contains %d sites, want initial site", got)
 	}
 
-	added, err := monitor.add("Example", "example.com")
+	added, err := monitor.add(context.Background(), "Example", "example.com")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,11 +62,15 @@ func TestMonitorPersistsSitesAndDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := len(monitor.list()); got != 2 {
+	sites, err = monitor.list(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(sites); got != 2 {
 		t.Fatalf("reloaded monitor contains %d sites, want 2", got)
 	}
 
-	removed, err := monitor.remove(added.ID)
+	removed, err := monitor.remove(context.Background(), added.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +81,11 @@ func TestMonitorPersistsSitesAndDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := len(monitor.list()); got != 1 {
+	sites, err = monitor.list(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(sites); got != 1 {
 		t.Fatalf("reloaded monitor contains %d sites after deletion, want 1", got)
 	}
 }
@@ -124,5 +137,26 @@ func TestListenAddress(t *testing.T) {
 	t.Setenv("ADDR", "127.0.0.1:9090")
 	if got := listenAddress(); got != "127.0.0.1:9090" {
 		t.Fatalf("listenAddress() = %q, want ADDR override", got)
+	}
+}
+
+func TestCronRouteRequiresSecret(t *testing.T) {
+	t.Setenv("CRON_SECRET", "test-cron-secret")
+	monitor := &monitor{sites: make(map[string]*Site)}
+	handler := monitor.handler()
+
+	request := httptest.NewRequest(http.MethodGet, "/api/cron", nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthorized cron status = %d, want %d", response.Code, http.StatusUnauthorized)
+	}
+
+	request = httptest.NewRequest(http.MethodGet, "/api/cron", nil)
+	request.Header.Set("Authorization", "Bearer test-cron-secret")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("authorized cron status = %d, want %d: %s", response.Code, http.StatusOK, response.Body.String())
 	}
 }

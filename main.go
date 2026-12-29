@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"database/sql"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
@@ -20,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 //go:embed web/index.html
@@ -55,6 +58,7 @@ type monitor struct {
 	mu       sync.RWMutex
 	sites    map[string]*Site
 	dataPath string
+	db       *sql.DB
 }
 
 func newMonitor(dataPath string) (*monitor, error) {
@@ -100,7 +104,56 @@ func newMonitor(dataPath string) (*monitor, error) {
 	return m, nil
 }
 
-func (m *monitor) list() []Site {
+func newPostgresMonitor(ctx context.Context, db *sql.DB) (*monitor, error) {
+	if _, err := db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS estadowebs_state (
+			id SMALLINT PRIMARY KEY CHECK (id = 1),
+			sites JSONB NOT NULL
+		)
+	`); err != nil {
+		return nil, fmt.Errorf("create site storage table: %w", err)
+	}
+	initialSiteID, err := newID()
+	if err != nil {
+		return nil, err
+	}
+	initialSites, err := json.Marshal([]Site{{
+		ID:     initialSiteID,
+		Name:   "Innovate Academy",
+		URL:    "https://www.innovateacademy.digital/",
+		Checks: []Check{},
+	}})
+	if err != nil {
+		return nil, fmt.Errorf("encode initial site: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO estadowebs_state (id, sites)
+		VALUES (1, $1::jsonb)
+		ON CONFLICT (id) DO NOTHING
+	`, string(initialSites)); err != nil {
+		return nil, fmt.Errorf("initialize site storage: %w", err)
+	}
+	return &monitor{db: db}, nil
+}
+
+func (m *monitor) list(ctx context.Context) ([]Site, error) {
+	if m.db != nil {
+		var content []byte
+		if err := m.db.QueryRowContext(ctx, "SELECT sites FROM estadowebs_state WHERE id = 1").Scan(&content); err != nil {
+			return nil, fmt.Errorf("read sites from database: %w", err)
+		}
+		var sites []Site
+		if err := json.Unmarshal(content, &sites); err != nil {
+			return nil, fmt.Errorf("decode sites from database: %w", err)
+		}
+		if sites == nil {
+			sites = []Site{}
+		}
+		sort.Slice(sites, func(i, j int) bool {
+			return strings.ToLower(sites[i].Name) < strings.ToLower(sites[j].Name)
+		})
+		return sites, nil
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	sites := make([]Site, 0, len(m.sites))
@@ -112,10 +165,41 @@ func (m *monitor) list() []Site {
 	sort.Slice(sites, func(i, j int) bool {
 		return strings.ToLower(sites[i].Name) < strings.ToLower(sites[j].Name)
 	})
-	return sites
+	return sites, nil
 }
 
-func (m *monitor) add(name, rawURL string) (Site, error) {
+func (m *monitor) updateDatabase(ctx context.Context, update func([]Site) ([]Site, error)) error {
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin site update: %w", err)
+	}
+	defer tx.Rollback()
+	var content []byte
+	if err := tx.QueryRowContext(ctx, "SELECT sites FROM estadowebs_state WHERE id = 1 FOR UPDATE").Scan(&content); err != nil {
+		return fmt.Errorf("read sites for update: %w", err)
+	}
+	var sites []Site
+	if err := json.Unmarshal(content, &sites); err != nil {
+		return fmt.Errorf("decode sites for update: %w", err)
+	}
+	sites, err = update(sites)
+	if err != nil {
+		return err
+	}
+	content, err = json.Marshal(sites)
+	if err != nil {
+		return fmt.Errorf("encode sites for update: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE estadowebs_state SET sites = $1::jsonb WHERE id = 1", string(content)); err != nil {
+		return fmt.Errorf("write sites to database: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit site update: %w", err)
+	}
+	return nil
+}
+
+func (m *monitor) add(ctx context.Context, name, rawURL string) (Site, error) {
 	normalizedURL, err := normalizeURL(rawURL)
 	if err != nil {
 		return Site{}, err
@@ -129,6 +213,15 @@ func (m *monitor) add(name, rawURL string) (Site, error) {
 		name = parsed.Hostname()
 	}
 	site := &Site{ID: id, Name: strings.TrimSpace(name), URL: normalizedURL, Checks: []Check{}}
+	if m.db != nil {
+		err := m.updateDatabase(ctx, func(sites []Site) ([]Site, error) {
+			return append(sites, *site), nil
+		})
+		if err != nil {
+			return Site{}, err
+		}
+		return *site, nil
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sites[id] = site
@@ -139,7 +232,22 @@ func (m *monitor) add(name, rawURL string) (Site, error) {
 	return *site, nil
 }
 
-func (m *monitor) remove(id string) (bool, error) {
+func (m *monitor) remove(ctx context.Context, id string) (bool, error) {
+	if m.db != nil {
+		removed := false
+		err := m.updateDatabase(ctx, func(sites []Site) ([]Site, error) {
+			remaining := make([]Site, 0, len(sites))
+			for _, site := range sites {
+				if site.ID == id {
+					removed = true
+					continue
+				}
+				remaining = append(remaining, site)
+			}
+			return remaining, nil
+		})
+		return removed, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	site, exists := m.sites[id]
@@ -185,13 +293,17 @@ func (m *monitor) saveLocked() error {
 	return nil
 }
 
-func (m *monitor) checkAll(ctx context.Context) {
+func (m *monitor) checkAll(ctx context.Context) error {
+	sites, err := m.list(ctx)
+	if err != nil {
+		return err
+	}
 	const concurrency = 8
 	semaphore := make(chan struct{}, concurrency)
 	var checks sync.WaitGroup
 
 checkSites:
-	for _, site := range m.list() {
+	for _, site := range sites {
 		select {
 		case <-ctx.Done():
 			break checkSites
@@ -205,10 +317,30 @@ checkSites:
 		}(site)
 	}
 	checks.Wait()
+	return ctx.Err()
 }
 
 func (m *monitor) checkOne(ctx context.Context, site Site) {
 	check := checkSite(ctx, site.URL)
+	if m.db != nil {
+		err := m.updateDatabase(ctx, func(sites []Site) ([]Site, error) {
+			for i := range sites {
+				if sites[i].ID != site.ID {
+					continue
+				}
+				sites[i].Checks = append(sites[i].Checks, check)
+				if len(sites[i].Checks) > maxHistory {
+					sites[i].Checks = sites[i].Checks[len(sites[i].Checks)-maxHistory:]
+				}
+				break
+			}
+			return sites, nil
+		})
+		if err != nil {
+			log.Printf("save status for %s: %v", site.URL, err)
+		}
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	current, exists := m.sites[site.ID]
@@ -312,7 +444,7 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 
 func requireAdmin(next http.HandlerFunc) http.HandlerFunc {
 	password := os.Getenv("ADMIN_PASSWORD")
-	required := os.Getenv("REQUIRE_ADMIN_PASSWORD") == "true"
+	required := os.Getenv("VERCEL") == "1" || os.Getenv("REQUIRE_ADMIN_PASSWORD") == "true"
 	return func(w http.ResponseWriter, r *http.Request) {
 		if password == "" {
 			if required {
@@ -344,7 +476,13 @@ func listenAddress() string {
 func (m *monitor) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/sites", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, m.list())
+		sites, err := m.list(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "No se pudieron cargar las webs"})
+			log.Printf("list sites: %v", err)
+			return
+		}
+		writeJSON(w, http.StatusOK, sites)
 	})
 	mux.HandleFunc("POST /api/sites", requireAdmin(func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, 8192)
@@ -353,16 +491,20 @@ func (m *monitor) handler() http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Solicitud no válida"})
 			return
 		}
-		site, err := m.add(request.Name, request.URL)
+		site, err := m.add(r.Context(), request.Name, request.URL)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		if os.Getenv("VERCEL") == "1" {
+			m.checkOne(r.Context(), site)
+		} else {
+			go m.checkOne(context.Background(), site)
+		}
 		writeJSON(w, http.StatusCreated, site)
-		go m.checkOne(context.Background(), site)
 	}))
 	mux.HandleFunc("DELETE /api/sites/{id}", requireAdmin(func(w http.ResponseWriter, r *http.Request) {
-		removed, err := m.remove(r.PathValue("id"))
+		removed, err := m.remove(r.Context(), r.PathValue("id"))
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "No se pudo guardar el cambio"})
 			return
@@ -373,6 +515,23 @@ func (m *monitor) handler() http.Handler {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
+	mux.HandleFunc("GET /api/cron", func(w http.ResponseWriter, r *http.Request) {
+		secret := os.Getenv("CRON_SECRET")
+		if secret == "" {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "El cron requiere configurar CRON_SECRET"})
+			return
+		}
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+secret)) != 1 {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "No autorizado"})
+			return
+		}
+		if err := m.checkAll(r.Context()); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "No se pudieron comprobar las webs"})
+			log.Printf("scheduled check: %v", err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
@@ -395,31 +554,70 @@ func (m *monitor) handler() http.Handler {
 }
 
 func main() {
-	dataPath := os.Getenv("SITES_DATA_PATH")
-	if dataPath == "" {
-		dataPath = filepath.Join("data", "sites.json")
-	}
-	m, err := newMonitor(dataPath)
-	if err != nil {
-		log.Fatal(err)
-	}
-	checkContext, stopChecks := context.WithCancel(context.Background())
-	defer stopChecks()
-	go func() {
-		m.checkAll(checkContext)
-		ticker := time.NewTicker(checkInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-checkContext.Done():
-				return
-			case <-ticker.C:
-				m.checkAll(checkContext)
-			}
-		}
-	}()
-	if os.Getenv("REQUIRE_ADMIN_PASSWORD") == "true" && strings.TrimSpace(os.Getenv("ADMIN_PASSWORD")) == "" {
+	isVercel := os.Getenv("VERCEL") == "1"
+	if (isVercel || os.Getenv("REQUIRE_ADMIN_PASSWORD") == "true") && strings.TrimSpace(os.Getenv("ADMIN_PASSWORD")) == "" {
 		log.Fatal("ADMIN_PASSWORD es obligatorio cuando REQUIRE_ADMIN_PASSWORD está activado")
+	}
+	if isVercel && strings.TrimSpace(os.Getenv("CRON_SECRET")) == "" {
+		log.Fatal("CRON_SECRET es obligatorio en Vercel")
+	}
+	var (
+		m   *monitor
+		err error
+	)
+	if databaseURL := os.Getenv("DATABASE_URL"); databaseURL != "" {
+		db, err := sql.Open("pgx", databaseURL)
+		if err != nil {
+			log.Fatal(err)
+		}
+		db.SetMaxOpenConns(5)
+		db.SetMaxIdleConns(1)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		if err := db.PingContext(ctx); err != nil {
+			cancel()
+			db.Close()
+			log.Fatalf("connect to site database: %v", err)
+		}
+		m, err = newPostgresMonitor(ctx, db)
+		cancel()
+		if err != nil {
+			db.Close()
+			log.Fatal(err)
+		}
+		defer db.Close()
+	} else {
+		if isVercel || os.Getenv("REQUIRE_DATABASE") == "true" {
+			log.Fatal("DATABASE_URL es obligatorio en el despliegue")
+		}
+		dataPath := os.Getenv("SITES_DATA_PATH")
+		if dataPath == "" {
+			dataPath = filepath.Join("data", "sites.json")
+		}
+		m, err = newMonitor(dataPath)
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
+	if !isVercel {
+		checkContext, stopChecks := context.WithCancel(context.Background())
+		defer stopChecks()
+		go func() {
+			if err := m.checkAll(checkContext); err != nil {
+				log.Printf("initial site check: %v", err)
+			}
+			ticker := time.NewTicker(checkInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-checkContext.Done():
+					return
+				case <-ticker.C:
+					if err := m.checkAll(checkContext); err != nil {
+						log.Printf("scheduled site check: %v", err)
+					}
+				}
+			}
+		}()
 	}
 	address := listenAddress()
 	server := &http.Server{

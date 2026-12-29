@@ -3,7 +3,7 @@
 Panel ligero para comprobar la disponibilidad de webs. Permite añadir y eliminar
 sitios, ver su estado HTTP, tiempo de respuesta e historial reciente.
 
-## Ejecutar
+## Ejecutar localmente
 
 Necesitas Go 1.22 o posterior:
 
@@ -11,9 +11,9 @@ Necesitas Go 1.22 o posterior:
 go run .
 ```
 
-Abre [http://localhost:8080](http://localhost:8080). El servidor comprueba los
-sitios cada 30 segundos y guarda la lista y el historial en `data/sites.json`.
-La ubicación se puede cambiar con `SITES_DATA_PATH`.
+Abre [http://localhost:8080](http://localhost:8080). En local, el servidor
+comprueba los sitios cada 30 segundos y guarda la lista y el historial en
+`data/sites.json`. La ubicación se puede cambiar con `SITES_DATA_PATH`.
 
 Para compilar un ejecutable de Windows de 64 bits:
 
@@ -21,20 +21,26 @@ Para compilar un ejecutable de Windows de 64 bits:
 GOOS=windows GOARCH=amd64 go build -o estadowebs.exe .
 ```
 
-Por defecto, el servidor solo escucha en `127.0.0.1:8080`. Para cambiar la
-dirección de escucha, configura `ADDR`. En un servicio de alojamiento se puede
-usar `PORT`; el servidor escuchará entonces en `0.0.0.0`.
+## Publicar en Vercel Hobby
 
-## Publicar en Render
+El proyecto se despliega desde la raíz con el framework Go; no necesita un
+`Publish Directory`. `vercel.json` programa una comprobación diaria, que es la
+frecuencia máxima permitida por Vercel Hobby.
 
-El archivo `render.yaml` configura el servicio Go, una comprobación de salud y
-un disco persistente para `data/sites.json`. En Render, crea un Blueprint desde
-este repositorio y la rama `main`. Al aplicar el Blueprint, configura
-`ADMIN_PASSWORD` con una contraseña segura y privada. La web pedirá esa
-contraseña al añadir o eliminar sitios; no la guardes en el código.
+Antes de desplegar:
 
-Este despliegue usa el plan de servicio más pequeño y un disco de 1 GB. Consulta
-[los precios de Render](https://render.com/pricing) antes de confirmar el
-despliegue. El plan gratuito no admite discos persistentes y se suspende por
-inactividad, por lo que no es adecuado para conservar esta lista ni monitorizar
-continuamente.
+1. Crea una base de datos PostgreSQL en Neon y copia su cadena de conexión
+   (`DATABASE_URL`). El plan gratuito de Neon tiene límites propios.
+2. Importa `Innovate-Academy/estadowebs` en Vercel con el directorio raíz vacío.
+   Vercel detectará Go a partir de `go.mod` y `main.go`.
+3. Configura estas variables de entorno en el proyecto:
+   - `DATABASE_URL`: cadena de conexión de Neon.
+   - `REQUIRE_DATABASE`: `true`.
+   - `REQUIRE_ADMIN_PASSWORD`: `true`.
+   - `ADMIN_PASSWORD`: contraseña privada para añadir y borrar webs.
+   - `CRON_SECRET`: secreto aleatorio para autorizar el cron diario.
+4. Despliega el proyecto. No incluyas secretos en el repositorio.
+
+El almacenamiento local de Vercel es efímero; las webs y su historial se guardan
+en PostgreSQL. Vercel Hobby ejecuta el cron una vez al día. Para comprobar cada
+30 segundos, ejecuta la aplicación localmente o usa un servidor permanente.
